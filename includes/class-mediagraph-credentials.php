@@ -19,11 +19,15 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class Mediagraph_Credentials {
 
-	const ACCESS_TOKEN  = 'mediagraph_access_token';
-	const REFRESH_TOKEN = 'mediagraph_refresh_token';
-	const EXPIRES_AT    = 'mediagraph_token_expires_at';
-	const CREATED_AT    = 'mediagraph_token_created_at';
-	const SCOPE         = 'mediagraph_token_scope';
+	const TOKEN_STATE = 'mediagraph_oauth_tokens';
+
+	private const LEGACY_TOKEN_OPTIONS = array(
+		'access_token'  => 'mediagraph_access_token',
+		'refresh_token' => 'mediagraph_refresh_token',
+		'expires_at'    => 'mediagraph_token_expires_at',
+		'created_at'    => 'mediagraph_token_created_at',
+		'scope'         => 'mediagraph_token_scope',
+	);
 
 	const USER_ID   = 'mediagraph_user_id';
 	const USER_NAME = 'mediagraph_user_name';
@@ -47,19 +51,19 @@ class Mediagraph_Credentials {
 	const EXPIRY_GRACE = 300;
 
 	/**
-	 * In-request memo so repeated get_option calls do not add up.
-	 *
-	 * @var array
-	 */
-	private $memo = array();
-
-	/**
 	 * Configured API base URL, always without a trailing slash.
 	 *
 	 * @return string
 	 */
 	public function api_base_url() {
-		$url = get_option( self::API_BASE_URL, self::DEFAULT_API_BASE_URL );
+		return $this->normalize_api_base_url( get_option( self::API_BASE_URL, '' ) );
+	}
+
+	/**
+	 * @param mixed $url Stored origin option.
+	 * @return string
+	 */
+	private function normalize_api_base_url( $url ) {
 		$url = is_string( $url ) && '' !== trim( $url ) ? trim( $url ) : self::DEFAULT_API_BASE_URL;
 
 		return untrailingslashit( $url );
@@ -71,21 +75,82 @@ class Mediagraph_Credentials {
 	 * Docker development points the server at host.docker.internal, which the
 	 * user's browser cannot resolve.
 	 *
+	 * @param string|null $api_base_url Captured API origin, if already read.
 	 * @return string
 	 */
-	public function browser_base_url() {
-		return str_replace( 'host.docker.internal', 'localhost', $this->api_base_url() );
+	public function browser_base_url( ?string $api_base_url = null ) {
+		return str_replace( 'host.docker.internal', 'localhost', $api_base_url ?? $this->api_base_url() );
+	}
+
+	/**
+	 * Read the token pair as one value, with a fallback for existing installs.
+	 *
+	 * @return array
+	 */
+	public function tokens() {
+		$tokens = get_option( self::TOKEN_STATE );
+
+		if ( is_array( $tokens ) && ! isset( $tokens['rejected_legacy_refresh'] ) ) {
+			return $tokens;
+		}
+
+		// Another worker can repopulate a shared cache miss during migration.
+		return $this->fresh_tokens() ?? array();
+	}
+
+	/**
+	 * Read after acquiring the connection lock. A waiting PHP worker may
+	 * still have its earlier option values in its in-process object cache.
+	 *
+	 * @return array|null Null when the database read failed.
+	 */
+	public function fresh_tokens() {
+		global $wpdb;
+
+		$options      = array_merge( array( self::TOKEN_STATE, self::API_BASE_URL ), array_values( self::LEGACY_TOKEN_OPTIONS ) );
+		$placeholders = implode( ', ', array_fill( 0, count( $options ), '%s' ) );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- This read must bypass the option cache; the table and placeholders are derived locally.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare( "SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name IN ($placeholders)", $options ),
+			OBJECT_K
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		if ( null === $rows || '' !== $wpdb->last_error ) {
+			return null;
+		}
+
+		$stored       = isset( $rows[ self::TOKEN_STATE ] ) ? maybe_unserialize( $rows[ self::TOKEN_STATE ]->option_value ) : null;
+		$api_base_url = $this->normalize_api_base_url( $rows[ self::API_BASE_URL ]->option_value ?? '' );
+
+		if ( is_array( $stored ) && ! isset( $stored['rejected_legacy_refresh'] ) ) {
+			return $stored + array( 'api_base_url' => $api_base_url );
+		}
+
+		$tokens = array( 'connection_id' => '', 'api_base_url' => $api_base_url, 'legacy' => true );
+
+		foreach ( self::LEGACY_TOKEN_OPTIONS as $key => $name ) {
+			$value          = $rows[ $name ]->option_value ?? '';
+			$tokens[ $key ] = in_array( $key, array( 'expires_at', 'created_at' ), true ) ? (int) $value : $value;
+		}
+
+		// An older in-flight worker may still save a replacement in the legacy
+		// options. Mark only the rejected token so that replacement stays visible.
+		if ( isset( $stored['rejected_legacy_refresh'] ) && hash( 'sha256', $tokens['refresh_token'] ) === $stored['rejected_legacy_refresh'] ) {
+			$tokens['refresh_token'] = '';
+		}
+
+		return $tokens;
 	}
 
 	/**
 	 * Current access token.
 	 *
-	 * Always read through this method; never cache the value in a constructor.
-	 *
 	 * @return string
 	 */
 	public function access_token() {
-		return (string) get_option( self::ACCESS_TOKEN, '' );
+		return $this->tokens()['access_token'] ?? '';
 	}
 
 	/**
@@ -94,7 +159,7 @@ class Mediagraph_Credentials {
 	 * @return string
 	 */
 	public function refresh_token() {
-		return (string) get_option( self::REFRESH_TOKEN, '' );
+		return $this->tokens()['refresh_token'] ?? '';
 	}
 
 	/**
@@ -115,11 +180,9 @@ class Mediagraph_Credentials {
 	 * @return bool
 	 */
 	public function is_connected() {
-		if ( ! $this->has_token() ) {
-			return false;
-		}
+		$tokens = $this->tokens();
 
-		return ! $this->is_expired() || '' !== $this->refresh_token();
+		return ! empty( $tokens['access_token'] ) && ( ! $this->is_expired( $tokens ) || ! empty( $tokens['refresh_token'] ) );
 	}
 
 	/**
@@ -128,10 +191,12 @@ class Mediagraph_Credentials {
 	 * Tokens with no recorded expiry are assumed live; the 401 retry in the
 	 * client is the backstop.
 	 *
+	 * @param array|null $tokens Token snapshot, if already read.
 	 * @return bool
 	 */
-	public function is_expired() {
-		$expires_at = (int) get_option( self::EXPIRES_AT, 0 );
+	public function is_expired( ?array $tokens = null ) {
+		$tokens     = $tokens ?? $this->tokens();
+		$expires_at = $tokens['expires_at'] ?? 0;
 
 		if ( $expires_at <= 0 ) {
 			return false;
@@ -155,44 +220,95 @@ class Mediagraph_Credentials {
 	 * @return int
 	 */
 	public function expires_at() {
-		return (int) get_option( self::EXPIRES_AT, 0 );
+		return $this->tokens()['expires_at'] ?? 0;
 	}
 
 	/**
-	 * Persist a token response from the OAuth server.
+	 * Persist a token response while holding the connection lock. A refresh
+	 * keeps its connection ID and preserves any omitted refresh token.
 	 *
-	 * Doorkeeper rotates refresh tokens, so an absent refresh_token in a
-	 * refresh response must not wipe the one we already hold.
-	 *
-	 * @param array $tokens Decoded token endpoint response.
-	 * @return void
+	 * @param string $lock         Held database lock.
+	 * @param string $api_base_url Token issuer and API origin.
+	 * @param array  $response     Decoded token endpoint response.
+	 * @param array  $current      Tokens being refreshed, empty for a new connection.
+	 * @return array|null Saved tokens or null on failure.
 	 */
-	public function store_tokens( array $tokens ) {
-		if ( empty( $tokens['access_token'] ) ) {
-			return;
+	public function store_tokens( $lock, $api_base_url, array $response, array $current = array() ) {
+		$created_at = ! empty( $response['created_at'] ) ? (int) $response['created_at'] : time();
+		$tokens     = array(
+			'connection_id' => $current['connection_id'] ?? wp_generate_uuid4(),
+			'api_base_url'  => $api_base_url,
+			'access_token'  => (string) $response['access_token'],
+			'refresh_token' => ! empty( $response['refresh_token'] ) ? (string) $response['refresh_token'] : ( $current['refresh_token'] ?? '' ),
+			'expires_at'    => ! empty( $response['expires_in'] ) ? $created_at + (int) $response['expires_in'] : 0,
+			'created_at'    => $created_at,
+			'scope'         => ! empty( $response['scope'] ) ? (string) $response['scope'] : ( $current['scope'] ?? '' ),
+		);
+
+		if ( ! $this->write_tokens( $lock, $tokens ) ) {
+			return null;
 		}
 
-		update_option( self::ACCESS_TOKEN, (string) $tokens['access_token'], false );
-
-		if ( ! empty( $tokens['refresh_token'] ) ) {
-			update_option( self::REFRESH_TOKEN, (string) $tokens['refresh_token'], false );
+		// A saved snapshot is authoritative before removing its legacy copy.
+		foreach ( self::LEGACY_TOKEN_OPTIONS as $option ) {
+			delete_option( $option );
 		}
 
-		if ( ! empty( $tokens['scope'] ) ) {
-			update_option( self::SCOPE, (string) $tokens['scope'], false );
+		return $tokens;
+	}
+
+	/**
+	 * Mark the rejected grant while leaving its access token usable until expiry.
+	 *
+	 * @param string $lock   Held database lock.
+	 * @param array  $tokens Rejected token snapshot.
+	 * @return bool Whether the rejection was recorded.
+	 */
+	public function reject_refresh_token( $lock, array $tokens ) {
+		if ( ! empty( $tokens['legacy'] ) ) {
+			return $this->write_tokens( $lock, array( 'rejected_legacy_refresh' => hash( 'sha256', $tokens['refresh_token'] ) ) );
 		}
 
-		$created_at = ! empty( $tokens['created_at'] ) ? (int) $tokens['created_at'] : time();
+		$tokens['refresh_token'] = '';
 
-		if ( ! empty( $tokens['expires_in'] ) ) {
-			update_option( self::EXPIRES_AT, $created_at + (int) $tokens['expires_in'], false );
-		} else {
-			delete_option( self::EXPIRES_AT );
+		return $this->write_tokens( $lock, $tokens );
+	}
+
+	/**
+	 * Store credentials atomically. Guard the write itself because wpdb may
+	 * retry a query after reconnecting, at which point the session lock is gone.
+	 *
+	 * @param string $lock   Held database lock.
+	 * @param array  $tokens Replacement token snapshot.
+	 * @return bool Whether the snapshot is saved.
+	 */
+	private function write_tokens( $lock, array $tokens ) {
+		global $wpdb;
+
+		$value = maybe_serialize( $tokens );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Write one private option only while this database session owns the lock.
+		$written = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+				SELECT %s, %s, 'no' FROM DUAL WHERE IS_USED_LOCK(%s) = CONNECTION_ID()
+				ON DUPLICATE KEY UPDATE option_value = %s",
+				self::TOKEN_STATE,
+				$value,
+				$lock,
+				$value
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		if ( ! $written ) {
+			return false;
 		}
 
-		update_option( self::CREATED_AT, $created_at, false );
+		wp_cache_set( self::TOKEN_STATE, $tokens, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
 
-		$this->memo = array();
+		return true;
 	}
 
 	/**
@@ -219,8 +335,6 @@ class Mediagraph_Credentials {
 		if ( isset( $whoami['membership']['role_level'] ) ) {
 			$this->set_if( self::ROLE, $whoami['membership']['role_level'] );
 		}
-
-		$this->memo = array();
 	}
 
 	/**
@@ -301,34 +415,55 @@ class Mediagraph_Credentials {
 	 * @return array
 	 */
 	public function connection_info() {
+		$tokens      = $this->tokens();
+		$has_token   = ! empty( $tokens['access_token'] );
+		$can_refresh = ! empty( $tokens['refresh_token'] );
+		$expired     = $this->is_expired( $tokens );
+
 		return array(
-			'connected'         => $this->is_connected(),
-			'has_token'         => $this->has_token(),
-			'expired'           => $this->is_expired(),
-			'can_refresh'       => $this->can_refresh(),
+			'connected'         => $has_token && ( ! $expired || $can_refresh ),
+			'has_token'         => $has_token,
+			'expired'           => $expired,
+			'can_refresh'       => $can_refresh,
 			'user_name'         => (string) get_option( self::USER_NAME, '' ),
 			'user_email'        => (string) get_option( self::USER_MAIL, '' ),
 			'organization_id'   => $this->organization_id(),
 			'organization_name' => $this->organization_name(),
 			'membership_role'   => (string) get_option( self::ROLE, '' ),
-			'token_created_at'  => (int) get_option( self::CREATED_AT, 0 ),
-			'token_expires_at'  => $this->expires_at(),
-			'scope'             => (string) get_option( self::SCOPE, '' ),
+			'token_created_at'  => $tokens['created_at'] ?? 0,
+			'token_expires_at'  => $tokens['expires_at'] ?? 0,
+			'scope'             => $tokens['scope'] ?? '',
 		);
 	}
 
 	/**
-	 * Forget the connection entirely.
+	 * Forget the connection while holding the connection lock.
+	 *
+	 * @param string $lock Held database lock.
+	 * @return bool Whether the credentials were cleared.
+	 */
+	public function forget( $lock ) {
+		if ( ! $this->write_tokens( $lock, array( 'connection_id' => wp_generate_uuid4() ) ) ) {
+			return false;
+		}
+
+		foreach ( self::LEGACY_TOKEN_OPTIONS as $option ) {
+			delete_option( $option );
+		}
+
+		$this->forget_identity();
+		Mediagraph_Cache::flush();
+
+		return true;
+	}
+
+	/**
+	 * Clear the identity cached for a previous authorization.
 	 *
 	 * @return void
 	 */
-	public function forget() {
+	public function forget_identity() {
 		$options = array(
-			self::ACCESS_TOKEN,
-			self::REFRESH_TOKEN,
-			self::EXPIRES_AT,
-			self::CREATED_AT,
-			self::SCOPE,
 			self::USER_ID,
 			self::USER_NAME,
 			self::USER_MAIL,
@@ -341,10 +476,6 @@ class Mediagraph_Credentials {
 		foreach ( $options as $option ) {
 			delete_option( $option );
 		}
-
-		Mediagraph_Cache::flush();
-
-		$this->memo = array();
 	}
 
 	/**

@@ -77,6 +77,7 @@ mkdir -p "${BUILD_DIR}/${PLUGIN_SLUG}" "${RELEASE_DIR}"
 rsync -a \
   --exclude='.*' \
   --exclude='node_modules/' \
+  --exclude='tests/' \
   --exclude="${BUILD_DIR}/" \
   --exclude="${RELEASE_DIR}/" \
   --exclude='create_oauth_app.rb' \

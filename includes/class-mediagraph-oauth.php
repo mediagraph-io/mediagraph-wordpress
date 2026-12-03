@@ -45,11 +45,11 @@ class Mediagraph_OAuth {
 	private $credentials;
 
 	/**
-	 * Guard against recursive refreshes within one request.
+	 * Guard against reentering the connection lock in one request.
 	 *
 	 * @var bool
 	 */
-	private $refreshing = false;
+	private $connection_locked = false;
 
 	/**
 	 * Constructor.
@@ -132,9 +132,14 @@ class Mediagraph_OAuth {
 		$state    = wp_generate_password( 40, false, false );
 		$verifier = $this->generate_code_verifier();
 
+		$tokens       = $this->credentials->tokens();
+		$api_base_url = $this->credentials->api_base_url();
+
 		set_transient( $this->handshake_key(), array(
-			'state'    => $state,
-			'verifier' => $verifier,
+			'state'         => $state,
+			'verifier'      => $verifier,
+			'connection_id' => $tokens['connection_id'] ?? '',
+			'api_base_url'  => $api_base_url,
 		), self::HANDSHAKE_TTL );
 
 		$params = array(
@@ -149,7 +154,7 @@ class Mediagraph_OAuth {
 
 		$url = add_query_arg(
 			array_map( 'rawurlencode', $params ),
-			trailingslashit( $this->credentials->browser_base_url() ) . 'oauth/authorize'
+			trailingslashit( $this->credentials->browser_base_url( $api_base_url ) ) . 'oauth/authorize'
 		);
 
 		// Deliberate off-site redirect to the Mediagraph authorization server.
@@ -194,7 +199,7 @@ class Mediagraph_OAuth {
 		$handshake = get_transient( $this->handshake_key() );
 		delete_transient( $this->handshake_key() );
 
-		if ( ! is_array( $handshake ) || empty( $handshake['state'] ) || empty( $handshake['verifier'] ) ) {
+		if ( ! is_array( $handshake ) || empty( $handshake['state'] ) || empty( $handshake['verifier'] ) || ! isset( $handshake['connection_id'], $handshake['api_base_url'] ) ) {
 			$this->fail( __( 'This connection attempt expired. Please click Connect and finish authorizing within 15 minutes.', 'mediagraph' ) );
 		}
 
@@ -202,19 +207,52 @@ class Mediagraph_OAuth {
 			$this->fail( __( 'The security check on the Mediagraph response failed. Please try connecting again.', 'mediagraph' ) );
 		}
 
-		$tokens = $this->request_tokens( array(
-			'grant_type'    => 'authorization_code',
-			'code'          => $code,
-			'redirect_uri'  => $this->redirect_uri(),
-			'client_id'     => self::CLIENT_ID,
-			'code_verifier' => $handshake['verifier'],
-		) );
+		$connection_id = $handshake['connection_id'];
+		$api_base_url  = $handshake['api_base_url'];
 
-		if ( is_wp_error( $tokens ) ) {
-			$this->fail( $tokens->get_error_message() );
+		$saved = $this->with_connection_lock(
+			function ( $lock ) use ( $handshake, $code, $connection_id, $api_base_url ) {
+				$current = $this->credentials->fresh_tokens();
+
+				if ( null === $current ) {
+					return $this->retry_error();
+				}
+
+				if ( $connection_id !== ( $current['connection_id'] ?? '' ) || $api_base_url !== $current['api_base_url'] ) {
+					return $this->connection_expired();
+				}
+
+				$tokens = $this->request_tokens(
+					$api_base_url,
+					array(
+						'grant_type'    => 'authorization_code',
+						'code'          => $code,
+						'redirect_uri'  => $this->redirect_uri(),
+						'client_id'     => self::CLIENT_ID,
+						'code_verifier' => $handshake['verifier'],
+					)
+				);
+
+				if ( is_wp_error( $tokens ) ) {
+					return $tokens;
+				}
+
+				$saved = $this->credentials->store_tokens( $lock, $api_base_url, $tokens );
+
+				if ( null === $saved ) {
+					return $this->retry_error();
+				}
+
+				$this->credentials->forget_identity();
+
+				return $saved;
+			}
+		);
+
+		if ( is_wp_error( $saved ) ) {
+			$this->fail( $saved->get_error_message() );
 		}
 
-		$this->credentials->store_tokens( $tokens );
 		Mediagraph_Cache::flush();
 
 		$this->refresh_identity();
@@ -224,86 +262,208 @@ class Mediagraph_OAuth {
 	}
 
 	/**
-	 * Exchange the refresh token for a new access token.
+	 * Refresh the access token this request used, or use the one a peer saved.
 	 *
-	 * @return bool True when a fresh access token is now stored.
+	 * @param array $previous Token snapshot used by the calling request.
+	 * @return array|WP_Error
 	 */
-	public function refresh() {
-		if ( $this->refreshing ) {
-			return false;
-		}
+	public function refresh( array $previous ) {
+		return $this->with_connection_lock(
+			function ( $lock ) use ( $previous ) {
+				$current = $this->credentials->fresh_tokens();
 
-		$refresh_token = $this->credentials->refresh_token();
+				if ( null === $current ) {
+					return $this->retry_error();
+				}
 
-		if ( '' === $refresh_token ) {
-			return false;
-		}
+				if ( ! $this->same_connection( $previous, $current ) ) {
+					return $this->connection_expired();
+				}
 
-		$this->refreshing = true;
+				if ( $previous['access_token'] !== $current['access_token'] && ! $this->credentials->is_expired( $current ) ) {
+					return $current;
+				}
 
-		$tokens = $this->request_tokens( array(
-			'grant_type'    => 'refresh_token',
-			'refresh_token' => $refresh_token,
-			'client_id'     => self::CLIENT_ID,
-		) );
+				if ( empty( $current['refresh_token'] ) ) {
+					return $this->connection_expired();
+				}
 
-		$this->refreshing = false;
+				$response = $this->request_tokens(
+					$current['api_base_url'],
+					array(
+						'grant_type'    => 'refresh_token',
+						'refresh_token' => $current['refresh_token'],
+						'client_id'     => self::CLIENT_ID,
+					)
+				);
 
-		if ( is_wp_error( $tokens ) ) {
-			Mediagraph_Logger::error( 'Token refresh failed', array( 'error' => $tokens->get_error_message() ) );
+				// Ignore the result if the credentials changed during the exchange.
+				// In-flight requests still running older plugin code do not use this lock.
+				$latest = $this->credentials->fresh_tokens();
 
-			// An invalid_grant means the refresh token is dead; keeping it
-			// would make every later request pay for a doomed refresh.
-			if ( 'mediagraph_invalid_grant' === $tokens->get_error_code() ) {
-				delete_option( Mediagraph_Credentials::REFRESH_TOKEN );
+				if ( null === $latest ) {
+					return $this->retry_error();
+				}
+
+				$legacy_loser = ! is_wp_error( $response ) && ! empty( $current['legacy'] )
+					&& $latest === array_replace( $current, array( 'refresh_token' => '' ) );
+
+				if ( $latest !== $current && ! $legacy_loser ) {
+					if ( ! $this->same_connection( $current, $latest ) ) {
+						return $this->connection_expired();
+					}
+
+					return $latest['access_token'] !== $current['access_token'] && ! $this->credentials->is_expired( $latest )
+						? $latest
+						: $this->retry_error();
+				}
+
+				if ( is_wp_error( $response ) ) {
+					Mediagraph_Logger::error( 'Token refresh failed', array( 'error' => $response->get_error_message() ) );
+
+					if ( 'mediagraph_invalid_grant' !== $response->get_error_code() ) {
+						return $this->retry_error();
+					}
+
+					return $this->credentials->reject_refresh_token( $lock, $current ) ? $this->connection_expired() : $this->retry_error();
+				}
+
+				$saved = $this->credentials->store_tokens( $lock, $current['api_base_url'], $response, $current );
+
+				if ( null === $saved ) {
+					return $this->retry_error();
+				}
+
+				Mediagraph_Logger::debug( 'Access token refreshed' );
+
+				return $saved;
 			}
-
-			return false;
-		}
-
-		$this->credentials->store_tokens( $tokens );
-		Mediagraph_Logger::debug( 'Access token refreshed' );
-
-		return true;
+		);
 	}
 
 	/**
-	 * Re-read identity from /api/whoami and cache it.
+	 * Re-read identity from /api/whoami and cache it for the same connection.
 	 *
 	 * @return array|WP_Error
 	 */
 	public function refresh_identity() {
-		$whoami = mediagraph()->client->get( 'api/whoami' );
+		$previous = $this->credentials->tokens();
+		$whoami   = mediagraph()->client->get( 'api/whoami' );
 
 		if ( is_wp_error( $whoami ) ) {
 			return $whoami;
 		}
 
-		if ( is_array( $whoami ) ) {
-			$this->credentials->store_identity( $whoami );
-		}
+		return $this->with_connection_lock(
+			function () use ( $previous, $whoami ) {
+				$current = $this->credentials->fresh_tokens();
 
-		return $whoami;
+				if ( null === $current ) {
+					return $this->retry_error();
+				}
+
+				if ( ! $this->same_connection( $previous, $current ) ) {
+					return $this->connection_expired();
+				}
+
+				$this->credentials->store_identity( $whoami );
+
+				return $whoami;
+			}
+		);
 	}
 
 	/**
 	 * Disconnect the site.
 	 *
-	 * @return void
+	 * @return true|WP_Error
 	 */
 	public function disconnect() {
-		$this->credentials->forget();
+		return $this->with_connection_lock(
+			function ( $lock ) {
+				return $this->credentials->forget( $lock ) ? true : $this->retry_error();
+			}
+		);
+	}
+
+	/**
+	 * Compare authorizations without confusing token rotation with reconnect.
+	 *
+	 * @param array $previous Previously observed credentials.
+	 * @param array $current  Current credentials.
+	 * @return bool
+	 */
+	private function same_connection( array $previous, array $current ) {
+		return ! empty( $previous['access_token'] )
+			&& ! empty( $current['access_token'] )
+			&& $previous['connection_id'] === $current['connection_id']
+			&& $previous['api_base_url'] === $current['api_base_url'];
+	}
+
+	/**
+	 * Serialize connection changes across PHP workers for this WordPress site.
+	 * MySQL/MariaDB release the advisory lock if the connection closes.
+	 *
+	 * @param callable $action Work to perform while holding the lock.
+	 * @return mixed|WP_Error
+	 */
+	private function with_connection_lock( callable $action ) {
+		global $wpdb;
+
+		if ( $this->connection_locked ) {
+			return $this->retry_error();
+		}
+
+		$lock = hash( 'sha256', DB_NAME . ':' . $wpdb->options . ':mediagraph_oauth' );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- A named database lock coordinates separate PHP workers.
+		if ( 1 !== (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 5)', $lock ) ) ) {
+			return $this->retry_error();
+		}
+
+		$this->connection_locked = true;
+
+		try {
+			return $action( $lock );
+		} finally {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Release the session lock even on failure.
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			$this->connection_locked = false;
+		}
+	}
+
+	/**
+	 * @return WP_Error
+	 */
+	private function retry_error() {
+		return new WP_Error(
+			'mediagraph_refresh_unavailable',
+			__( 'The Mediagraph connection could not be updated. Try again shortly.', 'mediagraph' ),
+			array( 'status' => 503 )
+		);
+	}
+
+	/**
+	 * @return WP_Error
+	 */
+	private function connection_expired() {
+		return new WP_Error(
+			'mediagraph_session_expired',
+			__( 'The Mediagraph connection has expired. Reconnect under Settings → Mediagraph.', 'mediagraph' ),
+			array( 'status' => 401 )
+		);
 	}
 
 	/**
 	 * POST to the token endpoint.
 	 *
-	 * @param array $body Form body.
+	 * @param string $api_base_url Token issuer.
+	 * @param array  $body         Form body.
 	 * @return array|WP_Error
 	 */
-	private function request_tokens( array $body ) {
+	private function request_tokens( $api_base_url, array $body ) {
 		$response = wp_remote_post(
-			trailingslashit( $this->credentials->api_base_url() ) . 'oauth/token',
+			trailingslashit( $api_base_url ) . 'oauth/token',
 			array(
 				'body'    => $body,
 				'timeout' => 30,

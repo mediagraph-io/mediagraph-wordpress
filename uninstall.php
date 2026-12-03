@@ -14,6 +14,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 }
 
 $mediagraph_options = array(
+	'mediagraph_oauth_tokens',
 	'mediagraph_access_token',
 	'mediagraph_refresh_token',
 	'mediagraph_token_expires_at',
