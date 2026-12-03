@@ -4,7 +4,7 @@ Tags: media, dam, digital asset management, images, gallery
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 2.2.1
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -151,6 +151,10 @@ explains the situation instead of failing silently.
 
 == Upgrade Notice ==
 
+= 2.2.1 =
+Fixes a connection issue when several picker requests refresh at once. If
+your site is already disconnected, reconnect under Settings → Mediagraph.
+
 = 2.2.0 =
 Images now come in at 2560px by default instead of full resolution, so
 WordPress no longer stores a full-size original next to its scaled copy.
@@ -168,6 +172,10 @@ controls work. Legacy Mediagraph blocks keep rendering and can be converted
 in-place from the editor toolbar.
 
 == Changelog ==
+
+= 2.2.1 =
+* Fixed a race that could disconnect sites when several requests refreshed
+  the Mediagraph connection at the same time.
 
 = 2.2.0 =
 * New default download quality: Web (2560px). 2560px is the largest image

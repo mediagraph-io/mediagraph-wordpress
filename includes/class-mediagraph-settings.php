@@ -132,10 +132,11 @@ class Mediagraph_Settings {
 	 * @return string
 	 */
 	public function sanitize_base_url( $value ) {
-		$value = untrailingslashit( esc_url_raw( trim( (string) $value ) ) );
+		$value       = untrailingslashit( esc_url_raw( trim( (string) $value ) ) );
+		$current_url = $this->credentials->api_base_url();
 
 		if ( '' === $value ) {
-			return Mediagraph_Credentials::DEFAULT_API_BASE_URL;
+			$value = Mediagraph_Credentials::DEFAULT_API_BASE_URL;
 		}
 
 		if ( ! preg_match( '#^https?://#i', $value ) ) {
@@ -145,13 +146,24 @@ class Mediagraph_Settings {
 				__( 'The Mediagraph URL must start with http:// or https://.', 'mediagraph' )
 			);
 
-			return $this->credentials->api_base_url();
+			return $current_url;
 		}
 
-		// Pointing at a different install invalidates the current token.
-		if ( $value !== $this->credentials->api_base_url() && $this->credentials->has_token() ) {
-			$this->credentials->forget();
+		if ( $value === $current_url ) {
+			return $value;
+		}
 
+		// Invalidate any connection and pending authorization for the old URL.
+		$was_connected = $this->credentials->has_token();
+		$result        = $this->oauth->disconnect();
+
+		if ( is_wp_error( $result ) ) {
+			add_settings_error( Mediagraph_Credentials::API_BASE_URL, 'mediagraph_url_change_failed', $result->get_error_message() );
+
+			return $current_url;
+		}
+
+		if ( $was_connected ) {
 			add_settings_error(
 				Mediagraph_Credentials::API_BASE_URL,
 				'mediagraph_url_changed',
@@ -489,7 +501,11 @@ class Mediagraph_Settings {
 	public function handle_disconnect() {
 		$this->authorize( 'mediagraph_disconnect' );
 
-		$this->oauth->disconnect();
+		$result = $this->oauth->disconnect();
+
+		if ( is_wp_error( $result ) ) {
+			$this->redirect( 'disconnect_failed', $result->get_error_message() );
+		}
 
 		$this->redirect( 'disconnected' );
 	}
@@ -573,12 +589,13 @@ class Mediagraph_Settings {
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		$notices = array(
-			'connected'      => array( 'success', __( 'Connected to Mediagraph.', 'mediagraph' ) ),
-			'disconnected'   => array( 'success', __( 'Disconnected from Mediagraph.', 'mediagraph' ) ),
-			'test_ok'        => array( 'success', __( 'Connection is working.', 'mediagraph' ) ),
-			'cache_cleared'  => array( 'success', __( 'Cached collections, folders, and lightboxes were cleared.', 'mediagraph' ) ),
-			'test_failed'    => array( 'error', __( 'Connection test failed.', 'mediagraph' ) ),
-			'connect_failed' => array( 'error', __( 'Could not finish connecting to Mediagraph.', 'mediagraph' ) ),
+			'connected'         => array( 'success', __( 'Connected to Mediagraph.', 'mediagraph' ) ),
+			'disconnected'      => array( 'success', __( 'Disconnected from Mediagraph.', 'mediagraph' ) ),
+			'test_ok'           => array( 'success', __( 'Connection is working.', 'mediagraph' ) ),
+			'cache_cleared'     => array( 'success', __( 'Cached collections, folders, and lightboxes were cleared.', 'mediagraph' ) ),
+			'test_failed'       => array( 'error', __( 'Connection test failed.', 'mediagraph' ) ),
+			'disconnect_failed' => array( 'error', __( 'Could not disconnect from Mediagraph.', 'mediagraph' ) ),
+			'connect_failed'    => array( 'error', __( 'Could not finish connecting to Mediagraph.', 'mediagraph' ) ),
 		);
 
 		if ( ! isset( $notices[ $notice ] ) ) {

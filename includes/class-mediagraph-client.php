@@ -77,10 +77,10 @@ class Mediagraph_Client {
 	 * @return string|WP_Error Temp file path on success.
 	 */
 	public function download( $endpoint, array $query = array() ) {
-		$prepared = $this->prepare();
+		$tokens = $this->prepare();
 
-		if ( is_wp_error( $prepared ) ) {
-			return $prepared;
+		if ( is_wp_error( $tokens ) ) {
+			return $tokens;
 		}
 
 		$temp_file = wp_tempnam( 'mediagraph' );
@@ -92,11 +92,21 @@ class Mediagraph_Client {
 			);
 		}
 
-		$response = $this->raw_download( $endpoint, $query, $temp_file );
+		$headers  = $this->headers( $tokens['access_token'] );
+		$response = $this->raw_download( $endpoint, $query, $temp_file, $headers, $tokens['api_base_url'] );
 
 		// A 401 here usually means the token aged out mid-session.
-		if ( $this->is_unauthorized( $response ) && $this->oauth->refresh() ) {
-			$response = $this->raw_download( $endpoint, $query, $temp_file );
+		if ( $this->is_unauthorized( $response ) ) {
+			$refreshed = $this->oauth->refresh( $tokens );
+
+			if ( is_wp_error( $refreshed ) ) {
+				$this->cleanup( $temp_file );
+
+				return $refreshed;
+			}
+
+			$headers['Authorization'] = 'Bearer ' . $refreshed['access_token'];
+			$response = $this->raw_download( $endpoint, $query, $temp_file, $headers, $tokens['api_base_url'] );
 		}
 
 		if ( is_wp_error( $response ) ) {
@@ -128,11 +138,12 @@ class Mediagraph_Client {
 	/**
 	 * Absolute URL for an API path.
 	 *
-	 * @param string $endpoint Path relative to the API base URL.
+	 * @param string      $endpoint     Path relative to the API base URL.
+	 * @param string|null $api_base_url Origin associated with the bearer, if any.
 	 * @return string
 	 */
-	public function url_for( $endpoint ) {
-		return trailingslashit( $this->credentials->api_base_url() ) . ltrim( (string) $endpoint, '/' );
+	public function url_for( $endpoint, ?string $api_base_url = null ) {
+		return trailingslashit( $api_base_url ?? $this->credentials->api_base_url() ) . ltrim( (string) $endpoint, '/' );
 	}
 
 	/**
@@ -144,16 +155,24 @@ class Mediagraph_Client {
 	 * @return array|WP_Error
 	 */
 	private function request( $method, $endpoint, array $args = array() ) {
-		$prepared = $this->prepare();
+		$tokens = $this->prepare();
 
-		if ( is_wp_error( $prepared ) ) {
-			return $prepared;
+		if ( is_wp_error( $tokens ) ) {
+			return $tokens;
 		}
 
-		$response = $this->raw_request( $method, $endpoint, $args );
+		$headers  = $this->headers( $tokens['access_token'] );
+		$response = $this->raw_request( $method, $endpoint, $args, $headers, $tokens['api_base_url'] );
 
-		if ( $this->is_unauthorized( $response ) && $this->oauth->refresh() ) {
-			$response = $this->raw_request( $method, $endpoint, $args );
+		if ( $this->is_unauthorized( $response ) ) {
+			$refreshed = $this->oauth->refresh( $tokens );
+
+			if ( is_wp_error( $refreshed ) ) {
+				return $refreshed;
+			}
+
+			$headers['Authorization'] = 'Bearer ' . $refreshed['access_token'];
+			$response = $this->raw_request( $method, $endpoint, $args, $headers, $tokens['api_base_url'] );
 		}
 
 		return $this->parse( $response, $endpoint );
@@ -162,10 +181,12 @@ class Mediagraph_Client {
 	/**
 	 * Ensure we hold a usable token before spending a request.
 	 *
-	 * @return true|WP_Error
+	 * @return array|WP_Error
 	 */
 	private function prepare() {
-		if ( ! $this->credentials->has_token() ) {
+		$tokens = $this->credentials->tokens();
+
+		if ( empty( $tokens['access_token'] ) ) {
 			return new WP_Error(
 				'mediagraph_not_connected',
 				__( 'This site is not connected to Mediagraph. Connect it under Settings → Mediagraph.', 'mediagraph' ),
@@ -173,36 +194,30 @@ class Mediagraph_Client {
 			);
 		}
 
-		if ( $this->credentials->is_expired() && ! $this->oauth->refresh() ) {
-			return new WP_Error(
-				'mediagraph_session_expired',
-				__( 'The Mediagraph connection has expired. Reconnect under Settings → Mediagraph.', 'mediagraph' ),
-				array( 'status' => 401 )
-			);
-		}
-
-		return true;
+		return $this->credentials->is_expired( $tokens ) ? $this->oauth->refresh( $tokens ) : $tokens;
 	}
 
 	/**
 	 * Issue the HTTP request.
 	 *
-	 * @param string $method   HTTP verb.
-	 * @param string $endpoint Path relative to the API base URL.
-	 * @param array  $args     Query parameters or body.
+	 * @param string $method       HTTP verb.
+	 * @param string $endpoint     Path relative to the API base URL.
+	 * @param array  $args         Query parameters or body.
+	 * @param array  $headers      Headers for this authorization.
+	 * @param string $api_base_url Origin associated with the bearer.
 	 * @return array|WP_Error
 	 */
-	private function raw_request( $method, $endpoint, array $args ) {
-		$url = $this->url_for( $endpoint );
+	private function raw_request( $method, $endpoint, array $args, array $headers, $api_base_url ) {
+		$url = $this->url_for( $endpoint, $api_base_url );
 
 		$request = array(
 			'method'  => $method,
-			'headers' => $this->headers(),
+			'headers' => $headers,
 			'timeout' => 30,
 		);
 
 		if ( 'GET' === $method ) {
-			$url = $this->build_url( $endpoint, $args );
+			$url = $this->build_url( $endpoint, $args, $api_base_url );
 		} else {
 			$request['body'] = wp_json_encode( $args );
 		}
@@ -213,13 +228,15 @@ class Mediagraph_Client {
 	/**
 	 * Issue a streaming download request.
 	 *
-	 * @param string $endpoint  Path relative to the API base URL.
-	 * @param array  $query     Query parameters.
-	 * @param string $temp_file Destination path.
+	 * @param string $endpoint     Path relative to the API base URL.
+	 * @param array  $query        Query parameters.
+	 * @param string $temp_file    Destination path.
+	 * @param array  $headers      Headers for this authorization.
+	 * @param string $api_base_url Origin associated with the bearer.
 	 * @return array|WP_Error
 	 */
-	private function raw_download( $endpoint, array $query, $temp_file ) {
-		$url = $this->build_url( $endpoint, $query );
+	private function raw_download( $endpoint, array $query, $temp_file, array $headers, $api_base_url ) {
+		$url = $this->build_url( $endpoint, $query, $api_base_url );
 
 		/**
 		 * Filter the timeout used when streaming an asset from Mediagraph.
@@ -231,7 +248,7 @@ class Mediagraph_Client {
 		return wp_remote_get(
 			$url,
 			array(
-				'headers'  => $this->headers(),
+				'headers'  => $headers,
 				'timeout'  => $timeout,
 				'stream'   => true,
 				'filename' => $temp_file,
@@ -242,11 +259,12 @@ class Mediagraph_Client {
 	/**
 	 * Request headers, including the current bearer token.
 	 *
+	 * @param string $access_token Bearer for this request.
 	 * @return array
 	 */
-	private function headers() {
+	private function headers( $access_token ) {
 		$headers = array(
-			'Authorization' => 'Bearer ' . $this->credentials->access_token(),
+			'Authorization' => 'Bearer ' . $access_token,
 			'Accept'        => 'application/json',
 			'Content-Type'  => 'application/json',
 			'User-Agent'    => 'MediagraphWordPress/' . MEDIAGRAPH_VERSION . '; ' . home_url( '/' ),
@@ -404,12 +422,13 @@ class Mediagraph_Client {
 	 * - An **associative** array (custom_meta) is expected as a JSON blob,
 	 *   because the endpoint runs JSON.parse on it.
 	 *
-	 * @param string $endpoint Path relative to the API base URL.
-	 * @param array  $args     Query parameters.
+	 * @param string $endpoint     Path relative to the API base URL.
+	 * @param array  $args         Query parameters.
+	 * @param string $api_base_url Origin associated with the bearer.
 	 * @return string
 	 */
-	private function build_url( $endpoint, array $args ) {
-		$url   = $this->url_for( $endpoint );
+	private function build_url( $endpoint, array $args, $api_base_url ) {
+		$url   = $this->url_for( $endpoint, $api_base_url );
 		$pairs = array();
 
 		foreach ( $args as $key => $value ) {
